@@ -25,6 +25,12 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         response_format=response_format,
         base_url=base_url,
         message_as_error=True,
+        quality=body.get("quality"),
+        background=body.get("background"),
+        output_format=body.get("output_format"),
+        output_compression=body.get("output_compression"),
+        partial_images=body.get("partial_images"),
+        moderation=body.get("moderation"),
     ))
     if body.get("stream"):
         return stream_image_chunks(outputs)

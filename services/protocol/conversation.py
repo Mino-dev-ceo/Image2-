@@ -6,10 +6,13 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from io import BytesIO
+from math import gcd
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 import tiktoken
+from PIL import Image, ImageOps
 
 from services.account_service import account_service
 from services.config import config
@@ -62,6 +65,78 @@ def image_stream_error_message(message: str) -> str:
     return text or "image generation failed"
 
 
+def is_retryable_image_generation_error(error: Exception) -> bool:
+    message = str(error or "")
+    text = message.lower()
+    status_code = int(getattr(error, "status_code", 0) or 0)
+    code = str(getattr(error, "code", "") or "").lower()
+    error_type = str(getattr(error, "error_type", "") or "").lower()
+
+    non_retryable_markers = (
+        "invalid_size",
+        "unsupported image model",
+        "image is required",
+        "content_policy_violation",
+        "content policy",
+        "policy violation",
+        "unsupported image",
+        "invalid_request_error",
+        "bad request",
+    )
+    if code in {"invalid_size", "content_policy_violation", "invalid_request_error"}:
+        return False
+    if status_code and status_code < 500 and status_code not in {408, 409, 429}:
+        return False
+    if any(marker in text for marker in non_retryable_markers):
+        return False
+
+    retryable_markers = (
+        "response.failed",
+        "response.incomplete",
+        "server_error",
+        "upstream_error",
+        "processing your request",
+        "please retry",
+        "try again",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "status=500",
+        "status=502",
+        "status=503",
+        "status=504",
+        "status=429",
+        "rate limit",
+        "too many requests",
+        "timeout",
+        "timed out",
+        "connection reset",
+        "connection aborted",
+        "stream was not closed cleanly",
+        "http/2 stream",
+        "internal_error",
+        "curl: (28)",
+        "curl: (35)",
+        "curl: (52)",
+        "curl: (56)",
+        "curl: (92)",
+        "tls connect error",
+        "openssl_internal",
+    )
+    if status_code in {408, 409, 429, 500, 502, 503, 504}:
+        return True
+    if error_type == "server_error" and code in {"", "upstream_error", "server_error"}:
+        return True
+    return any(marker in text for marker in retryable_markers)
+
+
+def image_retry_delay(attempt_number: int) -> float:
+    base = float(config.image_retry_backoff_secs)
+    if base <= 0:
+        return 0.0
+    return min(8.0, base * (2 ** max(0, attempt_number - 1)))
+
+
 def encode_images(images: Iterable[tuple[bytes, str, str]]) -> list[str]:
     return [base64.b64encode(data).decode("ascii") for data, _, _ in images if data]
 
@@ -75,6 +150,119 @@ def save_image_bytes(image_data: bytes, base_url: str | None = None) -> str:
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_bytes(image_data)
     return f"{(base_url or config.base_url)}/images/{relative_dir.as_posix()}/{filename}"
+
+
+def parse_pixel_size(size: str | None) -> tuple[int, int] | None:
+    value = str(size or "").strip().lower().replace("×", "x")
+    match = re.fullmatch(r"(\d{2,5})\s*x\s*(\d{2,5})", value)
+    if not match:
+        return None
+    width, height = int(match.group(1)), int(match.group(2))
+    if width < 64 or height < 64:
+        raise ImageGenerationError(
+            "size width and height must be at least 64 pixels",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    if width > 8192 or height > 8192 or width * height > 33_177_600:
+        raise ImageGenerationError(
+            "size is too large; maximum supported output is 8192x8192 and 33,177,600 pixels",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    return width, height
+
+
+RATIO_NATIVE_IMAGE_SIZES = {
+    "1:1": "1024x1024",
+    "16:9": "2048x1152",
+    "9:16": "1152x2048",
+    "4:3": "1536x1152",
+    "3:4": "1152x1536",
+}
+
+
+def normalize_native_image_size(size: str | None) -> str | None:
+    value = str(size or "").strip().lower().replace("×", "x")
+    if not value:
+        return None
+    if value == "auto":
+        return "auto"
+    if value in RATIO_NATIVE_IMAGE_SIZES:
+        return RATIO_NATIVE_IMAGE_SIZES[value]
+    dimensions = parse_pixel_size(value)
+    if not dimensions:
+        raise ImageGenerationError(
+            "size must be a pixel size like 3840x2160, auto, or a supported ratio",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    width, height = dimensions
+    pixels = width * height
+    if width > 3840 or height > 3840:
+        raise ImageGenerationError(
+            "size edge length must be less than or equal to 3840px",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    if width % 16 != 0 or height % 16 != 0:
+        raise ImageGenerationError(
+            "size width and height must be multiples of 16px",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    if max(width, height) / max(1, min(width, height)) > 3:
+        raise ImageGenerationError(
+            "size long edge to short edge ratio must not exceed 3:1",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    if pixels < 655_360 or pixels > 8_294_400:
+        raise ImageGenerationError(
+            "size total pixels must be between 655,360 and 8,294,400",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_size",
+            param="size",
+        )
+    return f"{width}x{height}"
+
+
+def pixel_size_ratio(size: str | None) -> str | None:
+    dimensions = parse_pixel_size(size)
+    if not dimensions:
+        return None
+    width, height = dimensions
+    divisor = gcd(width, height)
+    return f"{width // divisor}:{height // divisor}"
+
+
+def resize_image_bytes(image_data: bytes, size: str | None) -> bytes:
+    dimensions = parse_pixel_size(size)
+    if not dimensions:
+        return image_data
+    with Image.open(BytesIO(image_data)) as image:
+        image = ImageOps.exif_transpose(image)
+        if image.mode not in {"RGB", "RGBA"}:
+            image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+        if image.size == dimensions:
+            return image_data
+        resized = ImageOps.fit(image, dimensions, method=Image.Resampling.LANCZOS)
+        output = BytesIO()
+        resized.save(output, format="PNG", optimize=True)
+        return output.getvalue()
 
 
 def message_text(content: Any) -> str:
@@ -142,6 +330,11 @@ def assistant_history_messages(messages: list[dict[str, Any]]) -> list[str]:
 def build_image_prompt(prompt: str, size: str | None) -> str:
     if not size:
         return prompt
+    ratio = pixel_size_ratio(size)
+    if ratio:
+        width, height = parse_pixel_size(size) or (0, 0)
+        orientation = "横屏" if width >= height else "竖屏"
+        return f"{prompt.strip()}\n\n输出为 {ratio} {orientation}构图，适合 {width}x{height} 画幅。"
     if size not in {"1:1", "16:9", "9:16", "4:3", "3:4"}:
         return f"{prompt.strip()}\n\n输出图片，宽高比为 {size}。"
     hint = {
@@ -189,6 +382,8 @@ def format_image_result(
     base_url: str | None = None,
     created: int | None = None,
     message: str = "",
+    size: str | None = None,
+    resize: bool = False,
 ) -> dict[str, Any]:
     data: list[dict[str, Any]] = []
     for item in items:
@@ -196,15 +391,18 @@ def format_image_result(
         if not b64_json:
             continue
         revised_prompt = str(item.get("revised_prompt") or prompt).strip() or prompt
+        image_data = base64.b64decode(b64_json)
+        if resize:
+            image_data = resize_image_bytes(image_data, size)
         if response_format == "b64_json":
             data.append({
-                "b64_json": b64_json,
-                "url": save_image_bytes(base64.b64decode(b64_json), base_url),
+                "b64_json": base64.b64encode(image_data).decode("ascii"),
+                "url": save_image_bytes(image_data, base_url),
                 "revised_prompt": revised_prompt,
             })
         else:
             data.append({
-                "url": save_image_bytes(base64.b64decode(b64_json), base_url),
+                "url": save_image_bytes(image_data, base_url),
                 "revised_prompt": revised_prompt,
             })
     result: dict[str, Any] = {"created": created or int(time.time()), "data": data}
@@ -224,6 +422,12 @@ class ConversationRequest:
     response_format: str = "b64_json"
     base_url: str | None = None
     message_as_error: bool = False
+    quality: str | None = None
+    background: str | None = None
+    output_format: str | None = None
+    output_compression: int | None = None
+    partial_images: int | None = None
+    moderation: str | None = None
 
 
 @dataclass
@@ -512,12 +716,129 @@ def collect_text(backend: OpenAIBackendAPI, request: ConversationRequest) -> str
     return "".join(stream_text_deltas(backend, request))
 
 
+def _image_tool_item_data(item: dict[str, Any]) -> list[dict[str, Any]]:
+    if str(item.get("type") or "") != "image_generation_call":
+        return []
+    result = str(item.get("result") or "").strip()
+    if not result:
+        return []
+    output: dict[str, Any] = {"b64_json": result}
+    if item.get("revised_prompt"):
+        output["revised_prompt"] = str(item.get("revised_prompt") or "")
+    return [output]
+
+
+def _image_tool_completed_items(event: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for key in ("item", "output_item"):
+        value = event.get(key)
+        if isinstance(value, dict):
+            items.extend(_image_tool_item_data(value))
+    response = event.get("response")
+    output = response.get("output") if isinstance(response, dict) else None
+    if isinstance(output, list):
+        for item in output:
+            if isinstance(item, dict):
+                items.extend(_image_tool_item_data(item))
+    return items
+
+
+def stream_native_image_outputs(
+        backend: OpenAIBackendAPI,
+        request: ConversationRequest,
+        index: int = 1,
+        total: int = 1,
+) -> Iterator[ImageOutput]:
+    native_size = normalize_native_image_size(request.size)
+    payloads = backend.stream_image_generation_tool(
+        prompt=prompt_with_global_system(request.prompt),
+        model=request.model,
+        images=request.images or [],
+        size=native_size,
+        quality=request.quality,
+        background=request.background,
+        output_format=request.output_format,
+        output_compression=request.output_compression,
+        partial_images=request.partial_images,
+        moderation=request.moderation,
+    )
+    last_message = ""
+    for payload in payloads:
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        event_type = str(event.get("type") or "")
+        if event_type in {"response.output_item.done", "response.completed"}:
+            image_items = _image_tool_completed_items(event)
+            data = format_image_result(
+                image_items,
+                request.prompt,
+                request.response_format,
+                request.base_url,
+                int(time.time()),
+            )["data"]
+            if data:
+                yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)
+                return
+        if event_type in {"response.failed", "response.incomplete"}:
+            error = event.get("error") if isinstance(event.get("error"), dict) else {}
+            response = event.get("response") if isinstance(event.get("response"), dict) else {}
+            response_error = response.get("error") if isinstance(response.get("error"), dict) else {}
+            message = str(
+                error.get("message")
+                or response_error.get("message")
+                or response.get("status_details")
+                or event.get("message")
+                or event_type
+            )
+            logger.warning({
+                "event": "image_generation_tool_failed",
+                "upstream_event_type": event_type,
+                "error": error or response_error or None,
+                "status": response.get("status"),
+                "status_details": response.get("status_details"),
+            })
+            raise ImageGenerationError(message)
+        if event_type == "response.output_text.delta":
+            delta = str(event.get("delta") or "")
+            if delta:
+                last_message += delta
+                yield ImageOutput(
+                    kind="progress",
+                    model=request.model,
+                    index=index,
+                    total=total,
+                    text=delta,
+                    upstream_event_type=event_type,
+                )
+                continue
+        if event_type:
+            yield ImageOutput(
+                kind="progress",
+                model=request.model,
+                index=index,
+                total=total,
+                upstream_event_type=event_type,
+            )
+    if last_message:
+        yield ImageOutput(kind="message", model=request.model, index=index, total=total, text=last_message.strip())
+
+
 def stream_image_outputs(
         backend: OpenAIBackendAPI,
         request: ConversationRequest,
         index: int = 1,
         total: int = 1,
 ) -> Iterator[ImageOutput]:
+    if str(request.model or "").strip() in IMAGE_MODELS:
+        yield from stream_native_image_outputs(backend, request, index, total)
+        return
+
     last: dict[str, Any] = {}
     for event in conversation_events(
             backend,
@@ -577,6 +898,7 @@ def stream_image_outputs(
             request.response_format,
             request.base_url,
             int(time.time()),
+            size=request.size,
         )["data"]
         if data:
             yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data)
@@ -588,19 +910,38 @@ def stream_image_outputs(
 
 def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[ImageOutput]:
     if str(request.model or "").strip() not in IMAGE_MODELS:
-        raise ImageGenerationError("unsupported image model,supported models: " + ", ".join(IMAGE_MODELS))
+        raise ImageGenerationError(
+            "unsupported image model,supported models: " + ", ".join(IMAGE_MODELS),
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+            param="model",
+        )
+    normalize_native_image_size(request.size)
 
     emitted = False
+    emitted_result = False
     last_error = ""
+    max_attempts = max(1, int(config.image_retry_attempts))
     for index in range(1, request.n + 1):
-        while True:
+        failed_tokens: set[str] = set()
+        attempt_number = 0
+        while attempt_number < max_attempts:
             try:
-                token = account_service.get_available_access_token()
+                token = account_service.get_available_access_token(failed_tokens)
             except RuntimeError as exc:
-                if emitted:
+                if emitted_result:
                     return
-                raise ImageGenerationError(str(exc) or "image generation failed") from exc
+                if last_error:
+                    raise ImageGenerationError(image_stream_error_message(last_error)) from exc
+                raise ImageGenerationError(
+                    str(exc) or "no available image quota",
+                    status_code=429,
+                    error_type="insufficient_quota",
+                    code="insufficient_quota",
+                ) from exc
 
+            attempt_number += 1
             emitted_for_token = False
             returned_message = False
             returned_result = False
@@ -618,23 +959,61 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
                     emitted_for_token = True
                     returned_message = output.kind == "message"
                     returned_result = returned_result or output.kind == "result"
+                    emitted_result = emitted_result or output.kind == "result"
                     yield output
                 if returned_message or not returned_result:
                     account_service.mark_image_result(token, False)
                     return
                 account_service.mark_image_result(token, True)
                 break
-            except ImageGenerationError:
+            except ImageGenerationError as exc:
                 account_service.mark_image_result(token, False)
+                failed_tokens.add(token)
+                last_error = str(exc)
+                if is_token_invalid_error(last_error):
+                    account_service.remove_invalid_token(token, "image_stream")
+                if is_retryable_image_generation_error(exc) and attempt_number < max_attempts:
+                    delay = image_retry_delay(attempt_number)
+                    logger.warning({
+                        "event": "image_stream_failover_retry",
+                        "index": index,
+                        "attempt": attempt_number,
+                        "max_attempts": max_attempts,
+                        "retry_delay_secs": delay,
+                        "retryable": True,
+                        "error": last_error,
+                    })
+                    if delay:
+                        time.sleep(delay)
+                    continue
                 raise
             except Exception as exc:
                 account_service.mark_image_result(token, False)
+                failed_tokens.add(token)
                 last_error = str(exc)
                 logger.warning({"event": "image_stream_fail", "request_token": token, "error": last_error})
                 if not emitted_for_token and is_token_invalid_error(last_error):
                     account_service.remove_invalid_token(token, "image_stream")
+                    if attempt_number < max_attempts:
+                        continue
+                if is_retryable_image_generation_error(exc) and attempt_number < max_attempts:
+                    delay = image_retry_delay(attempt_number)
+                    logger.warning({
+                        "event": "image_stream_failover_retry",
+                        "index": index,
+                        "attempt": attempt_number,
+                        "max_attempts": max_attempts,
+                        "retry_delay_secs": delay,
+                        "retryable": True,
+                        "error": last_error,
+                    })
+                    if delay:
+                        time.sleep(delay)
                     continue
                 raise ImageGenerationError(image_stream_error_message(last_error)) from exc
+        else:
+            if last_error:
+                raise ImageGenerationError(image_stream_error_message(last_error))
 
     if not emitted:
         raise ImageGenerationError(image_stream_error_message(last_error))

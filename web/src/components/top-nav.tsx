@@ -6,6 +6,7 @@ import { Github } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
 import webConfig from "@/constants/common-env";
+import { logout } from "@/lib/api";
 import { getValidatedAuthSession } from "@/lib/auth-session";
 import { cn } from "@/lib/utils";
 import { clearStoredAuthSession, type StoredAuthSession } from "@/store/auth";
@@ -52,6 +53,11 @@ export function TopNav() {
   }, [pathname]);
 
   const handleLogout = async () => {
+    try {
+      await logout();
+    } catch {
+      // Local cleanup still makes the UI leave the authenticated area.
+    }
     await clearStoredAuthSession();
     router.replace("/login");
   };

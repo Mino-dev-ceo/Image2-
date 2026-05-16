@@ -6,9 +6,20 @@ __pycache__
 *.pyc
 *.pyo
 *.pyd
+.DS_Store
+.env
+.env.*
+!.env.example
+.env.local
+*.db
+*.sqlite
+*.sqlite3
 
 web/.next
 web/node_modules
 
+config.json
+data
+git_cache
 assets
 README.md

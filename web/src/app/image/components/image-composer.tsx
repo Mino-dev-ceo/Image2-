@@ -57,8 +57,10 @@ export function ImageComposer({
     { value: "", label: "未指定" },
     { value: "1:1", label: "1:1 (正方形)" },
     { value: "16:9", label: "16:9 (横版)" },
+    { value: "3840x2160", label: "4K 16:9 (3840x2160)" },
     { value: "4:3", label: "4:3 (横版)" },
     { value: "3:4", label: "3:4 (竖版)" },
+    { value: "2160x3840", label: "4K 9:16 (2160x3840)" },
     { value: "9:16", label: "9:16 (竖版)" },
   ];
   const imageSizeLabel = imageSizeOptions.find((option) => option.value === imageSize)?.label || "未指定";
@@ -279,4 +281,3 @@ export function ImageComposer({
     </div>
   );
 }
-

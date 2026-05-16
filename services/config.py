@@ -195,6 +195,20 @@ class ConfigStore:
             return 3
 
     @property
+    def image_retry_attempts(self) -> int:
+        try:
+            return max(1, int(self.data.get("image_retry_attempts", 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    @property
+    def image_retry_backoff_secs(self) -> float:
+        try:
+            return max(0.0, float(self.data.get("image_retry_backoff_secs", 0.5)))
+        except (TypeError, ValueError):
+            return 0.5
+
+    @property
     def auto_remove_invalid_accounts(self) -> bool:
         value = self.data.get("auto_remove_invalid_accounts", False)
         if isinstance(value, str):
@@ -265,6 +279,27 @@ class ConfigStore:
         ).strip().rstrip("/")
 
     @property
+    def cors_origins(self) -> list[str]:
+        raw = os.getenv("CHATGPT2API_CORS_ORIGINS") or self.data.get("cors_origins")
+        if isinstance(raw, list):
+            origins = [str(item or "").strip().rstrip("/") for item in raw]
+        else:
+            origins = [item.strip().rstrip("/") for item in str(raw or "").split(",")]
+        defaults = [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3002",
+            "http://127.0.0.1:3002",
+        ]
+        if self.base_url:
+            defaults.append(self.base_url)
+        result: list[str] = []
+        for origin in [*origins, *defaults]:
+            if origin and origin not in result and origin != "*":
+                result.append(origin)
+        return result
+
+    @property
     def app_version(self) -> str:
         try:
             value = VERSION_FILE.read_text(encoding="utf-8").strip()
@@ -278,6 +313,8 @@ class ConfigStore:
         data["image_retention_days"] = self.image_retention_days
         data["image_poll_timeout_secs"] = self.image_poll_timeout_secs
         data["image_account_concurrency"] = self.image_account_concurrency
+        data["image_retry_attempts"] = self.image_retry_attempts
+        data["image_retry_backoff_secs"] = self.image_retry_backoff_secs
         data["auto_remove_invalid_accounts"] = self.auto_remove_invalid_accounts
         data["auto_remove_rate_limited_accounts"] = self.auto_remove_rate_limited_accounts
         data["log_levels"] = self.log_levels
@@ -285,6 +322,7 @@ class ConfigStore:
         data["ai_review"] = self.ai_review
         data["global_system_prompt"] = self.global_system_prompt
         data["backup"] = self.get_backup_settings()
+        data["cors_origins"] = self.cors_origins
         data.pop("auth-key", None)
         return data
 

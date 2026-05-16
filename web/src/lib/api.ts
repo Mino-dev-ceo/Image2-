@@ -250,6 +250,20 @@ export async function login(authKey: string) {
   });
 }
 
+export async function fetchAuthSession() {
+  return httpRequest<LoginResponse>("/auth/session", {
+    redirectOnUnauthorized: false,
+  });
+}
+
+export async function logout() {
+  return httpRequest<{ ok: boolean }>("/auth/logout", {
+    method: "POST",
+    body: {},
+    redirectOnUnauthorized: false,
+  });
+}
+
 export async function fetchAccounts() {
   return httpRequest<AccountListResponse>("/api/accounts");
 }

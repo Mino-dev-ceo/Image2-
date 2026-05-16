@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import re
 from threading import Condition, Lock
 from typing import Any
 from datetime import datetime
@@ -46,6 +47,50 @@ class AccountService:
             return True
         return int(account.get("quota") or 0) > 0
 
+    @staticmethod
+    def _normalize_account_type(value: object) -> str | None:
+        normalized = re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
+        if not normalized:
+            return None
+        aliases = {
+            "free": "free",
+            "plus": "Plus",
+            "team": "Team",
+            "pro": "Pro",
+            "prolite": "ProLite",
+            "enterprise": "Enterprise",
+        }
+        return aliases.get(normalized)
+
+    def _search_account_type(self, value: object) -> str | None:
+        if isinstance(value, dict):
+            priority_keys = {
+                "accounttype",
+                "plantype",
+                "plan",
+                "subscription",
+                "subscriptiontype",
+                "sku",
+                "tier",
+            }
+            for key, item in value.items():
+                if re.sub(r"[^a-z0-9]+", "", str(key or "").strip().lower()) in priority_keys:
+                    result = self._normalize_account_type(item) if not isinstance(item, (dict, list)) else self._search_account_type(item)
+                    if result is not None:
+                        return result
+            for item in value.values():
+                if isinstance(item, (dict, list)):
+                    result = self._search_account_type(item)
+                    if result is not None:
+                        return result
+            return None
+        if isinstance(value, list):
+            for item in value:
+                result = self._search_account_type(item) if isinstance(item, (dict, list)) else self._normalize_account_type(item)
+                if result is not None:
+                    return result
+        return None
+
     def _normalize_account(self, item: dict) -> dict | None:
         if not isinstance(item, dict):
             return None
@@ -54,12 +99,13 @@ class AccountService:
             return None
         normalized = dict(item)
         normalized["access_token"] = access_token
-        normalized["type"] = normalized.get("type") or "free"
+        normalized["type"] = self._normalize_account_type(normalized.get("type")) or self._search_account_type(normalized) or "free"
         normalized["status"] = normalized.get("status") or "正常"
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
         normalized["image_quota_unknown"] = bool(normalized.get("image_quota_unknown"))
         normalized["email"] = normalized.get("email") or None
         normalized["user_id"] = normalized.get("user_id") or None
+        normalized["account_id"] = normalized.get("account_id") or None
         limits_progress = normalized.get("limits_progress")
         normalized["limits_progress"] = limits_progress if isinstance(limits_progress, list) else []
         normalized["default_model_slug"] = normalized.get("default_model_slug") or None
@@ -115,8 +161,8 @@ class AccountService:
                 self._image_inflight[access_token] = current_inflight - 1
             self._image_slot_condition.notify_all()
 
-    def get_available_access_token(self) -> str:
-        attempted_tokens: set[str] = set()
+    def get_available_access_token(self, excluded_tokens: set[str] | None = None) -> str:
+        attempted_tokens: set[str] = set(excluded_tokens or set())
         while True:
             access_token = self._acquire_next_candidate_token(excluded_tokens=attempted_tokens)
             attempted_tokens.add(access_token)

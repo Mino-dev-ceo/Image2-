@@ -1,6 +1,7 @@
 # Python-generated files
 __pycache__/
 *.py[oc]
+.DS_Store
 build/
 dist/
 wheels/
@@ -19,6 +20,8 @@ docker-compose-local.yml
 
 # Environment variables
 .env
+.env.*
+!.env.example
 .env.local
 
 # Database files

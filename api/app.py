@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from api import accounts, ai, image_tasks, register, system
-from api.support import resolve_web_asset, start_limited_account_watcher
+from api.support import inject_session_authorization, resolve_web_asset, start_limited_account_watcher
 from services.backup_service import backup_service
 from services.config import config
 
@@ -33,11 +33,17 @@ def create_app() -> FastAPI:
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
+        allow_origins=config.cors_origins,
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def session_cookie_auth(request, call_next):
+        inject_session_authorization(request.scope)
+        return await call_next(request)
+
     app.include_router(ai.create_router())
     app.include_router(accounts.create_router())
     app.include_router(image_tasks.create_router())

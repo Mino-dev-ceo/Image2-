@@ -6,7 +6,6 @@ import { LoaderCircle } from "lucide-react";
 import webConfig from "@/constants/common-env";
 import { useAuthGuard } from "@/lib/use-auth-guard";
 import type { RegisterConfig } from "@/lib/api";
-import { getStoredAuthKey } from "@/store/auth";
 
 import { useSettingsStore } from "../settings/store";
 import { RegisterCard } from "./components/register-card";
@@ -25,14 +24,15 @@ function RegisterDataController() {
   useEffect(() => {
     let source: EventSource | null = null;
     let closed = false;
-    void getStoredAuthKey().then((token) => {
-      if (closed || !token) return;
+    const connect = () => {
+      if (closed) return;
       const baseUrl = webConfig.apiUrl.replace(/\/$/, "");
-      source = new EventSource(`${baseUrl}/api/register/events?token=${encodeURIComponent(token)}`);
+      source = new EventSource(`${baseUrl}/api/register/events`, { withCredentials: true });
       source.onmessage = (event) => {
         setRegisterConfig(JSON.parse(event.data) as RegisterConfig);
       };
-    });
+    };
+    connect();
     return () => {
       closed = true;
       source?.close();

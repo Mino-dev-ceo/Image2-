@@ -51,8 +51,8 @@ def create_router() -> APIRouter:
         return {"register": register_service.reset()}
 
     @router.get("/api/register/events")
-    async def register_events(token: str = ""):
-        require_admin(f"Bearer {token}")
+    async def register_events(token: str = "", authorization: str | None = Header(default=None)):
+        require_admin(authorization or (f"Bearer {token}" if token else None))
 
         async def stream():
             last = ""

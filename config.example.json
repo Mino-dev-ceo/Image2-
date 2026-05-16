@@ -1,8 +1,11 @@
 {
-  "auth-key": "chatgpt2api",
+  "auth-key": "",
   "refresh_account_interval_minute": 60,
   "image_retention_days": 15,
   "image_poll_timeout_secs": 120,
+  "image_retry_attempts": 3,
+  "image_retry_backoff_secs": 0.5,
+  "image_account_concurrency": 3,
   "auto_remove_rate_limited_accounts": false,
   "auto_remove_invalid_accounts": true,
   "log_levels": [
@@ -13,6 +16,7 @@
   ],
   "proxy": "",
   "base_url": "",
+  "cors_origins": [],
   "sensitive_words": [],
   "global_system_prompt": "",
   "ai_review": {
@@ -45,6 +49,5 @@
       "auth_keys_snapshot": true,
       "images": false
     }
-  },
-  "image_account_concurrency": 3
+  }
 }

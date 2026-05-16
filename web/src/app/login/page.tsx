@@ -29,7 +29,6 @@ export default function LoginPage() {
     try {
       const data = await login(normalizedAuthKey);
       await setStoredAuthSession({
-        key: normalizedAuthKey,
         role: data.role,
         subjectId: data.subject_id,
         name: data.name,

@@ -29,6 +29,7 @@
 ```bash
 git clone git@github.com:basketikun/chatgpt2api.git
 cd chatgpt2api
+cp config.example.json config.json
 docker compose up -d
 ```
 
@@ -38,6 +39,18 @@ docker compose up -d
 - API 地址：`http://localhost:3000/v1`
 - 数据目录：`./data`
 
+### Zeabur 部署
+
+可以直接使用仓库里的 `Dockerfile` 部署。生产环境不要提交真实 `config.json`，在 Zeabur 项目的 Environment Variables 中设置：
+
+- `CHATGPT2API_AUTH_KEY`：管理员登录密钥，必须使用强随机值
+- `CHATGPT2API_BASE_URL`：部署后的公开域名，例如 `https://your-app.zeabur.app`
+- `STORAGE_BACKEND`：默认 `json`；生产建议使用 `postgres` 并同时配置 `DATABASE_URL`
+- `CHATGPT2API_CORS_ORIGINS`：如果你的前端和 API 不同域，填写前端域名，多个用英文逗号分隔
+- `CHATGPT2API_SESSION_SAMESITE=none`：仅当前端和 API 是不同站点且都走 HTTPS 时需要
+
+Web 面板登录后使用后端签名的 HttpOnly Cookie 会话。管理员 `auth-key` 只在登录请求里提交一次，不会写入浏览器 IndexedDB / localStorage，也不会被前端 JS 作为后续接口 Bearer Token 保存。外部 OpenAI 兼容客户端仍然使用 `Authorization: Bearer <auth-key>` 调用 API。
+
 ### 本地开发
 
 启动后端：
@@ -45,6 +58,7 @@ docker compose up -d
 ```bash
 git clone git@github.com:basketikun/chatgpt2api.git
 cd chatgpt2api
+cp config.example.json config.json
 uv sync
 uv run main.py
 ```

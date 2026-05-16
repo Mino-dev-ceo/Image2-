@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
-from curl_cffi import requests
+from curl_cffi import CurlHttpVersion, requests
 from PIL import Image
 
 from services.account_service import account_service
@@ -38,6 +38,8 @@ DEFAULT_CLIENT_VERSION = "prod-be885abbfcfe7b1f511e88b3003d9ee44757fbad"
 DEFAULT_CLIENT_BUILD_NUMBER = "5955942"
 DEFAULT_POW_SCRIPT = "https://chatgpt.com/backend-api/sentinel/sdk.js"
 CODEX_IMAGE_MODEL = "codex-gpt-image-2"
+CODEX_RESPONSES_IMAGE_MAIN_MODEL = "gpt-5.4-mini"
+CODEX_RESPONSES_USER_AGENT = "codex_cli_rs/0.118.0 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9"
 
 
 class OpenAIBackendAPI:
@@ -206,6 +208,7 @@ class OpenAIBackendAPI:
         result = {
             "email": me_payload.get("email"),
             "user_id": me_payload.get("id"),
+            "account_id": default_account.get("account_id"),
             "type": plan_type,
             "quota": quota,
             "image_quota_unknown": image_quota_unknown,
@@ -286,6 +289,141 @@ class OpenAIBackendAPI:
         if requirements.so_token:
             headers["OpenAI-Sentinel-SO-Token"] = requirements.so_token
         return self._headers(path, headers)
+
+    def _account_id(self) -> str:
+        """Return the ChatGPT account id needed by Codex Responses image calls."""
+        account = account_service.get_account(self.access_token) if self.access_token else {}
+        account = account if isinstance(account, dict) else {}
+        account_id = str(account.get("account_id") or "").strip()
+        if account_id:
+            return account_id
+        try:
+            return str(self._get_default_account().get("account_id") or "").strip()
+        except Exception as exc:
+            logger.debug({"event": "codex_account_id_lookup_failed", "error": repr(exc)})
+            return ""
+
+    def _codex_responses_headers(self, path: str, stream: bool = True) -> Dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+            "User-Agent": CODEX_RESPONSES_USER_AGENT,
+            "Session_id": new_uuid(),
+            "Originator": "codex_cli_rs",
+            "Connection": "Keep-Alive",
+        }
+        account_id = self._account_id()
+        if account_id:
+            headers["Chatgpt-Account-Id"] = account_id
+        return headers
+
+    def _image_data_url(self, image: str) -> str:
+        data = self._decode_image_base64(image)
+        mime_type = "image/png"
+        try:
+            with Image.open(BytesIO(data)) as img:
+                mime_type = Image.MIME.get(img.format, mime_type)
+        except Exception:
+            pass
+        return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+    def _build_image_generation_tool_payload(
+            self,
+            prompt: str,
+            model: str,
+            images: list[str],
+            size: str | None = None,
+            quality: str | None = None,
+            background: str | None = None,
+            output_format: str | None = None,
+            output_compression: int | None = None,
+            partial_images: int | None = None,
+            moderation: str | None = None,
+    ) -> Dict[str, Any]:
+        tool: Dict[str, Any] = {
+            "type": "image_generation",
+            "action": "edit" if images else "generate",
+            "model": "gpt-image-2",
+        }
+        for key, value in {
+            "size": size,
+            "quality": quality,
+            "background": background,
+            "output_format": output_format or "png",
+            "moderation": moderation,
+        }.items():
+            if str(value or "").strip():
+                tool[key] = str(value).strip()
+        if output_compression is not None and str(output_compression).strip():
+            tool["output_compression"] = int(output_compression)
+        if partial_images is not None and str(partial_images).strip():
+            tool["partial_images"] = int(partial_images)
+
+        content: list[Dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+        for image in images:
+            content.append({"type": "input_image", "image_url": self._image_data_url(image)})
+
+        main_model = CODEX_RESPONSES_IMAGE_MAIN_MODEL
+        if "/" in str(model or ""):
+            prefix, _, _ = str(model).rpartition("/")
+            if prefix.strip():
+                main_model = f"{prefix.strip()}/{main_model}"
+
+        return {
+            "instructions": "",
+            "stream": True,
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "parallel_tool_calls": True,
+            "include": ["reasoning.encrypted_content"],
+            "model": main_model,
+            "store": False,
+            "tool_choice": {"type": "image_generation"},
+            "input": [{"type": "message", "role": "user", "content": content}],
+            "tools": [tool],
+        }
+
+    def stream_image_generation_tool(
+            self,
+            prompt: str,
+            model: str,
+            images: Optional[list[str]] = None,
+            size: str | None = None,
+            quality: str | None = None,
+            background: str | None = None,
+            output_format: str | None = None,
+            output_compression: int | None = None,
+            partial_images: int | None = None,
+            moderation: str | None = None,
+    ) -> Iterator[str]:
+        if not self.access_token:
+            raise RuntimeError("access_token is required for image endpoints")
+        path = "/backend-api/codex/responses"
+        payload = self._build_image_generation_tool_payload(
+            prompt,
+            model,
+            images or [],
+            size=size,
+            quality=quality,
+            background=background,
+            output_format=output_format,
+            output_compression=output_compression,
+            partial_images=partial_images,
+            moderation=moderation,
+        )
+        response = self.session.post(
+            self.base_url + path,
+            headers=self._codex_responses_headers(path, stream=True),
+            json=payload,
+            timeout=300,
+            stream=True,
+            http_version=CurlHttpVersion.V1_1,
+        )
+        ensure_ok(response, path)
+        try:
+            yield from iter_sse_payloads(response)
+        finally:
+            response.close()
 
     def _api_messages_to_conversation_messages(self, messages: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
         """把标准 chat messages 转成 web conversation 所需的 messages。"""

@@ -12,7 +12,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import webConfig from "@/constants/common-env";
 import { fetchBackupDetail, getBackupDownloadUrl, type BackupDetail, type BackupInclude } from "@/lib/api";
-import { getStoredAuthKey } from "@/store/auth";
 import { useSettingsStore } from "../store";
 
 function formatDateTime(value?: string | null) {
@@ -127,15 +126,8 @@ export function BackupSettingsCard() {
 
   const handleDownload = async (key: string, name: string) => {
     try {
-      const authKey = await getStoredAuthKey();
-      if (!authKey) {
-        toast.error("当前登录态已失效，请重新登录后再下载");
-        return;
-      }
       const response = await fetch(`${webConfig.apiUrl.replace(/\/$/, "")}${getBackupDownloadUrl(key)}`, {
-        headers: {
-          Authorization: `Bearer ${authKey}`,
-        },
+        credentials: "include",
       });
       if (!response.ok) {
         let message = "下载备份失败";

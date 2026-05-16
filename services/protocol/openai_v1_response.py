@@ -11,6 +11,7 @@ from services.protocol.conversation import (
     ConversationRequest,
     ImageOutput,
     encode_images,
+    IMAGE_MODELS,
     stream_image_outputs_with_pool,
     stream_text_deltas,
     text_backend,
@@ -95,6 +96,27 @@ def image_output_items(prompt: str, data: list[dict[str, Any]], item_id: str | N
                 "revised_prompt": str(item.get("revised_prompt") or prompt).strip() or prompt,
             })
     return output
+
+
+def image_generation_tool_options(body: dict[str, Any]) -> dict[str, Any]:
+    for tool in body.get("tools") or []:
+        if not isinstance(tool, dict) or str(tool.get("type") or "").strip() != "image_generation":
+            continue
+        return {
+            key: tool.get(key)
+            for key in (
+                "model",
+                "size",
+                "quality",
+                "background",
+                "output_format",
+                "output_compression",
+                "partial_images",
+                "moderation",
+            )
+            if tool.get(key) is not None
+        }
+    return {}
 
 
 def response_created(response_id: str, model: str, created: int) -> dict[str, Any]:
@@ -192,7 +214,9 @@ def response_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
     prompt = extract_response_prompt(body.get("input"))
     if not prompt:
         raise HTTPException(status_code=400, detail={"error": "input text is required"})
-    model = str(body.get("model") or "gpt-image-2").strip() or "gpt-image-2"
+    tool_options = image_generation_tool_options(body)
+    body_model = str(body.get("model") or "").strip()
+    model = str(tool_options.get("model") or (body_model if body_model in IMAGE_MODELS else "") or "gpt-image-2").strip()
     image_info = extract_response_image(body.get("input"))
     if image_info:
         image_data, mime_type = image_info
@@ -202,9 +226,15 @@ def response_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
     image_outputs = stream_image_outputs_with_pool(ConversationRequest(
         prompt=prompt,
         model=model,
-        size=None if images else "1:1",
+        size=tool_options.get("size") if tool_options.get("size") is not None else (None if images else "1:1"),
         response_format="b64_json",
         images=images,
+        quality=tool_options.get("quality"),
+        background=tool_options.get("background"),
+        output_format=tool_options.get("output_format"),
+        output_compression=tool_options.get("output_compression"),
+        partial_images=tool_options.get("partial_images"),
+        moderation=tool_options.get("moderation"),
     ))
     yield from stream_image_response(image_outputs, prompt, model)
 

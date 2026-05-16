@@ -22,7 +22,13 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     base_url = str(body.get("base_url") or "") or None
     encoded_images = encode_images(images)
     if not encoded_images:
-        raise ImageGenerationError("image is required")
+        raise ImageGenerationError(
+            "image is required",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+            param="image",
+        )
     outputs = stream_image_outputs_with_pool(ConversationRequest(
         prompt=prompt,
         model=model,
@@ -32,6 +38,12 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         base_url=base_url,
         images=encoded_images,
         message_as_error=True,
+        quality=body.get("quality"),
+        background=body.get("background"),
+        output_format=body.get("output_format"),
+        output_compression=body.get("output_compression"),
+        partial_images=body.get("partial_images"),
+        moderation=body.get("moderation"),
     ))
     if body.get("stream"):
         return stream_image_chunks(outputs)

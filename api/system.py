@@ -4,10 +4,10 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from api.support import require_admin, require_identity, resolve_image_base_url
+from api.support import clear_session_cookie, require_admin, require_identity, resolve_image_base_url, set_session_cookie
 from services.backup_service import BackupError, backup_service
 from services.config import config
 from services.image_service import delete_images, download_images_zip, get_image_download_response, get_thumbnail_response, list_images
@@ -46,9 +46,7 @@ class BackupDeleteRequest(BaseModel):
 def create_router(app_version: str) -> APIRouter:
     router = APIRouter()
 
-    @router.post("/auth/login")
-    async def login(authorization: str | None = Header(default=None)):
-        identity = require_identity(authorization)
+    def auth_payload(identity: dict[str, object]) -> dict[str, object]:
         return {
             "ok": True,
             "version": app_version,
@@ -56,6 +54,24 @@ def create_router(app_version: str) -> APIRouter:
             "subject_id": identity.get("id"),
             "name": identity.get("name"),
         }
+
+    @router.post("/auth/login")
+    async def login(request: Request, authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization)
+        response = JSONResponse(auth_payload(identity))
+        set_session_cookie(response, request, identity)
+        return response
+
+    @router.get("/auth/session")
+    async def get_auth_session(authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization)
+        return auth_payload(identity)
+
+    @router.post("/auth/logout")
+    async def logout():
+        response = JSONResponse({"ok": True})
+        clear_session_cookie(response)
+        return response
 
     @router.get("/version")
     async def get_version():
